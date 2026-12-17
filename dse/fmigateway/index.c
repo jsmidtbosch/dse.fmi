@@ -236,7 +236,8 @@ void fmigateway_index_text_encoding(FmuInstanceData* fmu, ModelGatewayDesc* m,
                 /* Encoding. */
                 const char* encoding = signal_annotation(sv, i,
                     "dse.standards.fmi-ls-binary-to-text.encoding", NULL);
-                if (strcmp(encoding, "ascii85") != 0) continue;
+                if (encoding == NULL || strcmp(encoding, "ascii85") != 0)
+                    continue;
 
                 /* Index, all with same encoding (for now). */
                 // dse.standards.fmi-ls-binary-to-text.vref: [[2,3,4,5,6,7,8,9]

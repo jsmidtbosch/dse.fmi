@@ -161,15 +161,14 @@ tasks:
       - task: gen-modelcfmu-annotations
         vars:
           SIM_DIR: '{{.SIM_DIR}}'
-          RULESET: 'signal-direction'
-          INDEX: '{{.INDEX}}'
+          RULESET: '{{.RULESET | default "signal-direction"}}'
           SIGNAL_GROUPS: '{{.SIGNAL_GROUPS}}'
+          FMI_VERSION: '{{.FMI_VERSION}}'
       - task: gen-modelcfmu
         vars:
           SIM_DIR: '{{.SIM_DIR}}'
           FMU_NAME: '{{.FMU_NAME}}'
           PLATFORM: '{{coalesce .PLATFORM .PLATFORM_ARCH}}'
-          INDEX: '{{.INDEX}}'
           SIGNAL_GROUPS: '{{.SIGNAL_GROUPS}}'
           VERSION: '{{.VERSION}}'
           UUID: '{{.UUID}}'
@@ -195,6 +194,12 @@ tasks:
         SIGNAL_GROUPS:
           required: true
           hint: Comma-delimited list of SignalGroup names. Matches 'doc.Metadata.Name'.
+        RULESET:
+          required: false
+          hint: |
+            Ruleset which sets the FMU variable causality of the signals
+            (signal-direction).
+          default: signal-direction
         VERSION:
           required: false
           hint: Version of the generated FMU.
@@ -401,7 +406,7 @@ tasks:
       SIGNAL_GROUPS: "{{if .SIGNAL_GROUPS}}--signalgroups '{{.SIGNAL_GROUPS}}'{{else}}{{end}}"
       RULEFILE: "{{if .RULEFILE}}--rule '{{.RULEFILE}}'{{else}}{{end}}"
       RULESET: "{{if .RULESET}}--ruleset '{{.RULESET}}'{{else}}{{end}}"
-      INDEX: "{{if .INDEX}}--index{{else}}{{end}}"
+      FMI_VERSION: "{{if .FMI_VERSION}}--fmiVersion '{{.FMI_VERSION}}'{{else}}{{end}}"
     cmds:
       - echo "USING {{.FMI_IMAGE}} CMD {{.TASK}}"
       - docker run --rm
@@ -413,7 +418,7 @@ tasks:
             {{.SIGNAL_GROUPS}}
             {{.RULEFILE}}
             {{.RULESET}}
-            {{.INDEX}}
+            {{.FMI_VERSION}}
     requires:
       vars: []
 

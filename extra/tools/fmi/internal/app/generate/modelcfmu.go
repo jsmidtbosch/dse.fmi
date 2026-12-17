@@ -10,7 +10,9 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/google/uuid"
@@ -43,7 +45,6 @@ type GenModelCFmuCommand struct {
 
 	// Model parameter
 	startTime float64
-	endTime   float64
 	stepSize  float64
 
 	libRootPath     string
@@ -68,7 +69,6 @@ func NewModelCFmuCommand(name string) *GenModelCFmuCommand {
 
 	// Default values
 	c.startTime = 0.0
-	c.endTime = 9999.0
 	c.stepSize = 0.0005
 
 	return c
@@ -109,6 +109,11 @@ func (c *GenModelCFmuCommand) Run() error {
 	if stackDoc.File != filepath.Join(c.simpath, "data/simulation.yaml") {
 		// This constraint is hard coded in fmi2fmu.c.
 		return fmt.Errorf("simulation layout incorrect, Stack should be in file data/simulation.yaml (is in: %s)", stackDoc.File)
+	}
+
+	// Check the SignalGroups, before any output is created.
+	if err := validateSharedSignals(index, true); err != nil {
+		return err
 	}
 
 	// Build the FMU file layout.
@@ -161,7 +166,8 @@ func (c *GenModelCFmuCommand) Run() error {
 	// Construct the FMU Model Description.
 	fmuModelDescriptionFilename := filepath.Join(fmuOutDir, "modelDescription.xml")
 	fmt.Fprintf(flag.CommandLine.Output(), "Create FMU Model Description (%s) ...\n", fmuModelDescriptionFilename)
-	fmuXml := c.createFmuXml(c.name, c.uuid, c.version, c.signalGroups, index)
+	scalarGroups, binaryGroups := mergedSignalGroups(index, c.signalGroups)
+	fmuXml := c.createFmuXml(c.name, c.uuid, c.version, slices.Concat(variableNames(scalarGroups), binaryGroups))
 	if err := writeXml(fmuXml, fmuModelDescriptionFilename); err != nil {
 		return fmt.Errorf("could not generate the FMU Model Description (%v)", err)
 	}
@@ -176,7 +182,7 @@ func (c *GenModelCFmuCommand) Run() error {
 	return nil
 }
 
-func (c *GenModelCFmuCommand) createFmuXml(name string, uuid string, version string, signalGroups string, index *index.YamlFileIndex) interface{} {
+func (c *GenModelCFmuCommand) createFmuXml(name string, uuid string, version string, signalGroups []schema_kind.SignalGroup) interface{} {
 
 	fmiConfig := fmi.FmiConfig{
 		Name:            name,
@@ -184,7 +190,6 @@ func (c *GenModelCFmuCommand) createFmuXml(name string, uuid string, version str
 		Version:         version,
 		Description:     fmt.Sprintf("Model: %s, via FMI ModelC FMU (using DSE ModelC Runtime).", name),
 		StartTime:       c.startTime,
-		StopTime:        &c.endTime,
 		StepSize:        c.stepSize,
 		GenerationTool:  "DSE FMI - ModelC FMU",
 		FmiVersion:      c.fmiVersion,
@@ -196,7 +201,7 @@ func (c *GenModelCFmuCommand) createFmuXml(name string, uuid string, version str
 		if err := fmi2.SetGeneralFmuXmlFields(fmiConfig, &fmuXml); err != nil {
 			return err
 		}
-		if _, err := fmi2.VariablesFromSignalgroups(&fmuXml, signalGroups, index); err != nil {
+		if _, err := fmi2.VariablesFromSignalGroupObject(&fmuXml, signalGroups); err != nil {
 			return err
 		}
 		return fmuXml
@@ -205,7 +210,8 @@ func (c *GenModelCFmuCommand) createFmuXml(name string, uuid string, version str
 		if err := fmi3.SetGeneralFmuXmlFields(fmiConfig, &fmuXml); err != nil {
 			return err
 		}
-		if _, err := fmi3.VariablesFromSignalgroups(&fmuXml, signalGroups, index); err != nil {
+		fmi3.AddTimeVariable(&fmuXml)
+		if _, err := fmi3.VariablesFromSignalGroupObject(&fmuXml, signalGroups); err != nil {
 			return err
 		}
 		return fmuXml
@@ -222,10 +228,13 @@ type GenModelCFmuAnnotationCommand struct {
 	mappingFile  string
 	ruleFile     string
 	ruleset      string
+	fmiVersion   string
 	logLevel     int
 
-	index *index.YamlFileIndex
-	vref  int // Increment before use (i.e. 1, 2, 3...)
+	index     *index.YamlFileIndex
+	work      *index.YamlFileIndex // Copy of the SignalGroups, the originals are not changed.
+	annotated map[int]bool         // Indexes of the annotated SignalGroups.
+	vref      int                  // Increment before use (i.e. 1, 2, 3...)
 }
 
 type Ruleset struct {
@@ -239,6 +248,7 @@ func NewGenModelCFmuAnnotationCommand(name string) *GenModelCFmuAnnotationComman
 	c.fs.StringVar(&c.mappingFile, "mapping", "", "mapping file")
 	c.fs.StringVar(&c.ruleFile, "rule", "", "rules in a csv format")
 	c.fs.StringVar(&c.ruleset, "ruleset", "", "use a predefined set of rules ('signal-direction')")
+	c.fs.StringVar(&c.fmiVersion, "fmiVersion", "2", "Modelica FMI Version of the FMU (the text encoding of binary signals is only annotated for FMI 2)")
 	c.fs.IntVar(&c.logLevel, "log", 4, "Loglevel")
 
 	return c
@@ -263,15 +273,41 @@ func (c *GenModelCFmuAnnotationCommand) Run() error {
 	if len(c.simpath) == 0 {
 		return fmt.Errorf("nothing to do, provide simpath")
 	}
+	if c.fmiVersion != "2" && c.fmiVersion != "3" {
+		return fmt.Errorf("unsupported FMI version: %q", c.fmiVersion)
+	}
 	c.index = index.NewYamlFileIndex()
+	c.annotated = map[int]bool{}
+	ruleset, err := c.getRuleset()
+	if err != nil {
+		return err
+	}
 	c.index.Scan(c.simpath)
 	if len(c.index.DocMap["Stack"]) != 1 {
 		return fmt.Errorf("simulation folder contains %d Stacks, expected 1", len(c.index.DocMap["Stack"]))
 	}
+	// The SignalGroups of a previous run are replaced, they are not an input.
+	generated := c.generatedFiles()
+	if len(ruleset.rules) > 0 {
+		if err := c.checkGeneratedFiles(generated); err != nil {
+			return err
+		}
+	}
+	c.work = copySignalGroups(c.index, generated)
 
-	// Generate the annotations.
+	// Generate the annotations (on the copies) and the merged SignalGroups.
 	if err := c.runAnnotateSignalGroups(); err != nil {
 		return err
+	}
+	resolveSharedSignals(c.work, c.annotated)
+	c.assignVariables()
+	if err := validateSharedSignals(c.work, false); err != nil {
+		return err
+	}
+	if len(ruleset.rules) > 0 {
+		if err := c.writeMergedSignalGroups(generated); err != nil {
+			return err
+		}
 	}
 	if err := c.runAnnotateStack(); err != nil {
 		return err
@@ -303,6 +339,7 @@ func (c *GenModelCFmuAnnotationCommand) runAnnotateStack() error {
 	stackDoc.Metadata.Annotations["model_runtime__model_inst"] = strings.Join(modelNames, ",")
 
 	// Yaml Files, annotation: model_runtime__yaml_files (list).
+	// Sorted, the order of the files sets the precedence of repeated signals.
 	yamlFiles := []string{}
 	for file := range c.index.FileMap {
 		if f, err := filepath.Rel(c.simpath, file); err == nil {
@@ -310,6 +347,7 @@ func (c *GenModelCFmuAnnotationCommand) runAnnotateStack() error {
 			fmt.Fprintf(flag.CommandLine.Output(), "Model Runtime YAML File: %s -> %s\n", file, f)
 		}
 	}
+	slices.Sort(yamlFiles)
 	stackDoc.Metadata.Annotations["model_runtime__yaml_files"] = yamlFiles
 
 	c.index.Updated(stackDoc.File)
@@ -321,7 +359,7 @@ func (c *GenModelCFmuAnnotationCommand) runAnnotateSignalGroups() error {
 	if len(c.signalGroups) > 0 {
 		filter = strings.Split(c.signalGroups, ",")
 	}
-	if signalGroupDocs, ok := c.index.DocMap["SignalGroup"]; ok {
+	if signalGroupDocs, ok := c.work.DocMap["SignalGroup"]; ok {
 		for i, doc := range signalGroupDocs {
 			if len(filter) > 0 && !slices.Contains(filter, doc.Metadata.Name) {
 				continue
@@ -331,7 +369,8 @@ func (c *GenModelCFmuAnnotationCommand) runAnnotateSignalGroups() error {
 				continue
 			}
 			fmt.Fprintf(flag.CommandLine.Output(), "Annotate SignalGroup: %s (%s)\n", doc.Metadata.Name, doc.File)
-			signalGroupDoc := &c.index.DocMap["SignalGroup"][i]
+			signalGroupDoc := &c.work.DocMap["SignalGroup"][i]
+			c.annotated[i] = true
 			if err := c.annotateSignalgroup(signalGroupDoc); err != nil {
 				return err
 			}
@@ -432,8 +471,11 @@ func (c *GenModelCFmuAnnotationCommand) annotateSignalgroup(signalgroupDoc *kind
 		return err
 	}
 	if len(ruleset.rules) > 0 {
-		if err := c.applyRule(ruleset, signalgroupDoc); err != nil {
-			return fmt.Errorf("could not apply rules. (%w)", err)
+		// Binary signals are not annotated by the rules.
+		if signalgroupDoc.Metadata.Annotations["vector_type"] != "binary" {
+			if err := c.applyRule(ruleset, signalgroupDoc); err != nil {
+				return fmt.Errorf("could not apply rules. (%w)", err)
+			}
 		}
 
 		simbusChannelName, err := lookupSimBusChannelName(c.index, signalgroupDoc)
@@ -443,28 +485,229 @@ func (c *GenModelCFmuAnnotationCommand) annotateSignalgroup(signalgroupDoc *kind
 			if signalgroupDoc.Metadata.Labels == nil {
 				signalgroupDoc.Metadata.Labels = schema_kind.Labels{}
 			}
-			signalgroupDoc.Metadata.Labels["virtual_model_name"] = "__fmu_modelc_runtime__"
+			signalgroupDoc.Metadata.Labels["virtual_model_name"] = virtualModelName
 			signalgroupDoc.Metadata.Labels["virtual_channel_name"] = simbusChannelName
 		}
+	}
 
-		// Annotate based on direction (scalar/real).
-		signalgroupSpec := signalgroupDoc.Spec.(*schema_kind.SignalGroupSpec)
-		directions := []string{"input", "output"}
-		for _, signal := range signalgroupSpec.Signals {
-			if direction, ok := (*signal.Annotations)["fmi_variable_causality"]; ok {
-				if slices.Contains(directions, direction.(string)) {
-					var vref int
-					c.vref += 1
-					vref = c.vref
-					(*signal.Annotations)["fmi_variable_vref"] = vref
-					(*signal.Annotations)["fmi_variable_type"] = "Real"
-					(*signal.Annotations)["fmi_variable_name"] = signal.Signal
+	return nil
+}
+
+// assignVariables sets the variable annotations (vref, type and name) of the
+// signals with a causality, these are the single definition of each signal. The
+// name is the signal name, with the channel appended if the signal is also a
+// variable of another channel.
+func (c *GenModelCFmuAnnotationCommand) assignVariables() {
+	channels := map[string]string{} // Variable name -> channel which has it.
+	for i, doc := range c.work.DocMap["SignalGroup"] {
+		if !c.annotated[i] {
+			continue
+		}
+		channel, _ := virtualChannel(doc)
+		for _, signal := range doc.Spec.(*schema_kind.SignalGroupSpec).Signals {
+			if signal.Annotations == nil || (*signal.Annotations)["internal"] == true {
+				continue
+			}
+			if direction, ok := (*signal.Annotations)[fmiVariablePrefix+"causality"].(string); ok && (direction == "input" || direction == "output") {
+				c.vref += 1
+				(*signal.Annotations)[fmiVariablePrefix+"vref"] = c.vref
+				(*signal.Annotations)[fmiVariablePrefix+"type"] = "Real"
+				// The same signal on another channel is another variable.
+				name := signal.Signal
+				if first, ok := channels[name]; !ok {
+					channels[name] = channel
+				} else if first != channel {
+					name = signal.Signal + "_" + channel
+				}
+				(*signal.Annotations)[fmiVariablePrefix+"name"] = name
+			}
+		}
+	}
+}
+
+// writeMergedSignalGroups writes the SignalGroups which are annotated, merged
+// per channel, to the simulation (one file of the non-binary and one file of the
+// binary signals). These are the SignalGroups of the Virtual Model, the
+// original SignalGroups are not changed.
+func (c *GenModelCFmuAnnotationCommand) writeMergedSignalGroups(files []string) error {
+	scalar, binary := mergedSignalGroups(c.work, c.signalGroups)
+	if err := c.assignBinaryVrefs(binary); err != nil {
+		return err
+	}
+	for i, groups := range [][]schema_kind.SignalGroup{scalar, binary} {
+		file := files[i]
+		if len(groups) == 0 {
+			delete(c.index.FileMap, file)
+			if err := os.Remove(file); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+			continue
+		}
+		fmt.Fprintf(flag.CommandLine.Output(), "Create merged SignalGroups: %s\n", file)
+		for j := range groups {
+			if err := writeYaml(&groups[j], file, j > 0); err != nil {
+				return err
+			}
+		}
+		if err := c.index.Add(file); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// The annotations of a binary signal which hold value references.
+var (
+	binaryVrefAnnotations     = []string{"fmi_variable_vref", "fmi_variable_vref_input", "fmi_variable_vref_output"}
+	binaryVrefListAnnotations = []string{
+		"dse.standards.fmi-ls-binary-to-text.vref",
+		"dse.standards.fmi-ls-bus-topology.rx_vref",
+		"dse.standards.fmi-ls-bus-topology.tx_vref",
+	}
+)
+
+var busIdOfMimeType = regexp.MustCompile(`;\s*bus_id=(\d+)`)
+
+// completeBinarySignal adds the annotations which a binary signal needs to be
+// an FMU variable, and which are missing. The mime_type is mandatory. Without
+// a complete rx_vref and tx_vref there is one input (rx) and one output (tx)
+// variable, with temporary references which are replaced by assignBinaryVrefs.
+// The text encoding (encoding and vref list) is only for FMI 2, which has the
+// binary data in String variables.
+func completeBinarySignal(signal schema_kind.Signal, fmi2 bool) error {
+	if signal.Annotations == nil {
+		return fmt.Errorf("binary signal %s has no annotation mime_type", signal.Signal)
+	}
+	annotations := *signal.Annotations
+	mimeType, _ := annotations["mime_type"].(string)
+	if mimeType == "" {
+		return fmt.Errorf("binary signal %s has no annotation mime_type", signal.Signal)
+	}
+
+	const (
+		busId    = "dse.standards.fmi-ls-bus-topology.bus_id"
+		rxVref   = "dse.standards.fmi-ls-bus-topology.rx_vref"
+		txVref   = "dse.standards.fmi-ls-bus-topology.tx_vref"
+		textVref = "dse.standards.fmi-ls-binary-to-text.vref"
+		encoding = "dse.standards.fmi-ls-binary-to-text.encoding"
+		vref     = "fmi_variable_vref"
+	)
+	if _, ok := annotations[busId]; !ok {
+		id := 1
+		if m := busIdOfMimeType.FindStringSubmatch(mimeType); m != nil {
+			id, _ = strconv.Atoi(m[1])
+		}
+		annotations[busId] = id
+	}
+	if _, ok := annotations[encoding]; fmi2 && !ok {
+		annotations[encoding] = "ascii85"
+	}
+	rx, _ := annotations[rxVref].([]any)
+	tx, _ := annotations[txVref].([]any)
+	if len(rx) == 0 || len(tx) == 0 {
+		rx, tx = []any{1}, []any{2}
+		annotations[rxVref], annotations[txVref] = rx, tx
+		delete(annotations, textVref)
+		for _, k := range binaryVrefAnnotations {
+			delete(annotations, k)
+		}
+	}
+	if _, ok := annotations[vref]; !ok {
+		annotations[vref] = rx[0]
+	}
+	if _, ok := annotations[textVref]; fmi2 && !ok {
+		annotations[textVref] = slices.Concat(rx, tx)
+	}
+	return nil
+}
+
+// assignBinaryVrefs completes the annotations of the binary signals (see
+// completeBinarySignal) and replaces their value references with the next
+// unused references (after those of the scalar variables), so that they are
+// unique in the FMU. The references of a signal keep their order, and a
+// reference used by several annotations of the signal remains the same.
+func (c *GenModelCFmuAnnotationCommand) assignBinaryVrefs(groups []schema_kind.SignalGroup) error {
+	for _, group := range groups {
+		for _, signal := range group.Spec.Signals {
+			if err := completeBinarySignal(signal, c.fmiVersion == "2"); err != nil {
+				return fmt.Errorf("%w (channel %s)", err, *group.Metadata.Name)
+			}
+			annotations := *signal.Annotations
+			used := []int{}
+			for _, k := range binaryVrefAnnotations {
+				if v, ok := annotations[k].(int); ok {
+					used = append(used, v)
+				}
+			}
+			for _, k := range binaryVrefListAnnotations {
+				if list, ok := annotations[k].([]any); ok {
+					for _, item := range list {
+						if v, ok := item.(int); ok {
+							used = append(used, v)
+						}
+					}
+				}
+			}
+			slices.Sort(used)
+			mapping := map[int]int{}
+			for _, v := range slices.Compact(used) {
+				c.vref += 1
+				mapping[v] = c.vref
+			}
+			for _, k := range binaryVrefAnnotations {
+				if v, ok := annotations[k].(int); ok {
+					annotations[k] = mapping[v]
+				}
+			}
+			for _, k := range binaryVrefListAnnotations {
+				if list, ok := annotations[k].([]any); ok {
+					renumbered := slices.Clone(list)
+					for i, item := range list {
+						if v, ok := item.(int); ok {
+							renumbered[i] = mapping[v]
+						}
+					}
+					annotations[k] = renumbered
 				}
 			}
 		}
-		c.index.Updated(signalgroupDoc.File)
 	}
+	return nil
+}
 
+// generatedFiles returns the files of the merged SignalGroups (non-binary,
+// binary) of the simulation.
+func (c *GenModelCFmuAnnotationCommand) generatedFiles() []string {
+	files := []string{}
+	for _, name := range mergedSignalGroupFiles {
+		files = append(files, filepath.Join(c.simpath, "data", name))
+	}
+	return files
+}
+
+// checkGeneratedFiles checks that the files of the merged SignalGroups, which
+// are replaced, are not files of the user.
+func (c *GenModelCFmuAnnotationCommand) checkGeneratedFiles(files []string) error {
+	for _, file := range files {
+		if _, err := os.Stat(file); err != nil {
+			continue
+		}
+		docs := 0
+		for _, list := range c.index.DocMap {
+			for _, doc := range list {
+				if doc.File != file {
+					continue
+				}
+				docs++
+				if _, ok := doc.Metadata.Annotations[mergedSourcesAnnotation]; !ok || doc.Kind != "SignalGroup" {
+					return fmt.Errorf("file %s exists and is not a generated SignalGroup file, not replaced", file)
+				}
+			}
+		}
+		if docs == 0 {
+			return fmt.Errorf("file %s exists and is not a generated SignalGroup file, not replaced", file)
+		}
+	}
 	return nil
 }
 
@@ -477,10 +720,16 @@ func (c *GenModelCFmuAnnotationCommand) getRuleset() (ruleset Ruleset, err error
 	} else {
 		switch c.ruleset {
 		case "signal-direction":
-			ruleset.rules = [][]string{
-				{"Annotation", "Value", "FmiAnnotation", "FmiValue"},
-				{"direction", "input", "fmi_variable_causality", "input"},
-				{"direction", "output", "fmi_variable_causality", "output"},
+			// As the dse.opstools merge: the direction annotations and their
+			// aliases, softecu_direction has precedence (as the last rule applied).
+			ruleset.rules = [][]string{{"Annotation", "Value", "FmiAnnotation", "FmiValue"}}
+			for _, annotation := range []string{"direction", "softecu_direction"} {
+				for value, causality := range map[string]string{
+					"input": "input", "sourcetotarget": "input", "m2e": "input",
+					"output": "output", "targettosource": "output", "e2m": "output",
+				} {
+					ruleset.rules = append(ruleset.rules, []string{annotation, value, fmiVariablePrefix + "causality", causality})
+				}
 			}
 		case "":
 			// Nothing to do ... no ruleset.
@@ -494,16 +743,13 @@ func (c *GenModelCFmuAnnotationCommand) getRuleset() (ruleset Ruleset, err error
 func (c *GenModelCFmuAnnotationCommand) applyRule(ruleset Ruleset, signalgroupDoc *kind.KindDoc) error {
 	signalgroupSpec := signalgroupDoc.Spec.(*schema_kind.SignalGroupSpec)
 
-	if sg_type := signalgroupDoc.Metadata.Annotations["vector_type"]; sg_type != nil {
-		if sg_type == "binary" {
-			return fmt.Errorf("binary not supported")
-		}
-	}
-
 	for _, signal := range signalgroupSpec.Signals {
+		if signal.Annotations == nil {
+			continue
+		}
 		for _, rule := range ruleset.rules[1:] {
-			if ann := (*signal.Annotations)[rule[0]]; ann != nil {
-				if ann == rule[1] {
+			if ann, ok := (*signal.Annotations)[rule[0]].(string); ok {
+				if strings.EqualFold(ann, rule[1]) {
 					(*signal.Annotations)[rule[2]] = rule[3]
 				}
 			}

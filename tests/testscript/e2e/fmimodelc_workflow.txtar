@@ -1,0 +1,201 @@
+env FMU_NAME=test_fmu
+
+exec cp -r . $WORKDIR
+cd $WORKDIR
+mkdir out
+
+cp sim/data/model.yaml original-model.yaml
+cp sim/data/sg_extra.yaml original-sg_extra.yaml
+cp sim/data/signalgroup-network.yaml original-network.yaml
+
+
+exec sh -e fmi.sh gen-modelcfmu-annotations --sim /sim --signalgroups scalar_vector,network,sg_a,sg_b --ruleset signal-direction
+exists sim/data/signalgroup_scalar.yaml
+exists sim/data/signalgroup_binary.yaml
+
+cmp sim/data/model.yaml original-model.yaml
+cmp sim/data/sg_extra.yaml original-sg_extra.yaml
+cmp sim/data/signalgroup-network.yaml original-network.yaml
+
+filecontains sim/data/signalgroup_scalar.yaml 'name: scalar'
+filecontains sim/data/signalgroup_scalar.yaml 'virtual_model_name: __fmu_modelc_runtime__'
+filecontains sim/data/signalgroup_scalar.yaml 'virtual_channel_name: scalar'
+filecontains sim/data/signalgroup_scalar.yaml 'modelcfmu_signalgroups: scalar_vector,sg_a,sg_b'
+filecontains sim/data/signalgroup_scalar.yaml 'signal: counter'
+filecontains sim/data/signalgroup_scalar.yaml 'signal: foo'
+filecontains sim/data/signalgroup_scalar.yaml 'signal: shared_in'
+
+! filecontains sim/data/signalgroup_scalar.yaml 'signal: loop'
+! filecontains sim/data/signalgroup_scalar.yaml 'signal: hidden'
+
+! filecontains sim/data/signalgroup_scalar.yaml 'fmi_variable_vref: 4'
+
+filecontains sim/data/signalgroup_binary.yaml 'vector_type: binary'
+filecontains sim/data/signalgroup_binary.yaml 'virtual_channel_name: network'
+filecontains sim/data/signalgroup_binary.yaml 'fmi_variable_vref: 6'
+filecontains sim/data/signalgroup_binary.yaml 'fmi_variable_vref_output: 7'
+
+filecontains sim/data/signalgroup_binary.yaml 'signal: can_minimal'
+filecontains sim/data/signalgroup_binary.yaml 'fmi_variable_vref: 12'
+filecontains sim/data/signalgroup_binary.yaml 'dse.standards.fmi-ls-bus-topology.bus_id: 2'
+
+filecontains sim/data/simulation.yaml 'data/signalgroup_scalar.yaml'
+filecontains sim/data/simulation.yaml 'data/signalgroup_binary.yaml'
+
+exec sh -e fmi.sh gen-modelcfmu --sim /sim --name $FMU_NAME --outdir /out --signalgroups scalar_vector,network,sg_a,sg_b
+exists out/$FMU_NAME.fmu
+exists out/$FMU_NAME/modelDescription.xml
+exists out/$FMU_NAME/binaries/linux64/fmi2modelcfmu.so
+exists out/$FMU_NAME/binaries/linux64/libmodelc.so
+exists out/$FMU_NAME/resources/sim/data/signalgroup_scalar.yaml
+exists out/$FMU_NAME/resources/sim/data/signalgroup_binary.yaml
+
+filecontains out/$FMU_NAME/modelDescription.xml 'name="counter" valueReference="1" causality="output"'
+filecontains out/$FMU_NAME/modelDescription.xml 'name="foo" valueReference="2" causality="input"'
+filecontains out/$FMU_NAME/modelDescription.xml 'name="shared_in" valueReference="3" causality="input"'
+filecontains out/$FMU_NAME/modelDescription.xml 'name="network_1_1_rx" valueReference="4"'
+filecontains out/$FMU_NAME/modelDescription.xml 'name="network_2_1_rx" valueReference="12" causality="input"'
+filecontains out/$FMU_NAME/modelDescription.xml 'name="network_2_1_tx" valueReference="13" causality="output"'
+! filecontains out/$FMU_NAME/modelDescription.xml 'name="loop"'
+! filecontains out/$FMU_NAME/modelDescription.xml 'name="hidden"'
+
+exec sh -e fmi.sh gen-modelcfmu --sim /sim --name only_scalar --outdir /out --signalgroups scalar_vector
+filecontains out/only_scalar/modelDescription.xml 'name="counter"'
+! filecontains out/only_scalar/modelDescription.xml 'name="network_1_1_rx"'
+
+exec sh -e fmi.sh gen-modelcfmu --sim /sim --name fmu3 --outdir /out --fmiVersion 3
+filecontains out/fmu3/modelDescription.xml 'name="time"'
+filecontains out/fmu3/modelDescription.xml 'name="counter"'
+
+exec sh -e fmi.sh gen-modelcfmu-annotations --sim /sim --signalgroups scalar_vector,network,sg_a,sg_b --ruleset signal-direction --fmiVersion 3
+exec sh -e fmi.sh gen-modelcfmu --sim /sim --name fmu3_binary --outdir /out --fmiVersion 3
+filecontains out/fmu3_binary/modelDescription.xml 'name="network_2_1_rx" valueReference="12"'
+filecontains out/fmu3_binary/modelDescription.xml 'name="network_2_1_tx" valueReference="13"'
+
+
+-- fmi.sh --
+docker run --rm \
+    --user "$(id -u):$(id -g)" \
+    -v $ENTRYWORKDIR/sim:/sim \
+    -v $ENTRYWORKDIR/out:/out \
+    $FMI_IMAGE "$@"
+
+-- sim/data/simulation.yaml --
+---
+kind: Stack
+metadata:
+  name: target_stack
+spec:
+  models:
+    - name: simbus
+      model:
+        name: simbus
+      uid: 0
+      channels:
+        - expectedModelCount: 1
+          name: scalar
+        - expectedModelCount: 1
+          name: network
+    - name: target_inst
+      uid: 42
+      model:
+        name: Target
+      channels:
+        - name: scalar
+          alias: scalar_vector
+        - name: network
+          alias: network_vector
+
+-- sim/data/model.yaml --
+---
+kind: Model
+metadata:
+  name: Target
+spec:
+  runtime:
+    dynlib:
+      - os: linux
+        arch: amd64
+        path: lib/libtarget.so
+  channels:
+    - alias: scalar_vector
+      selectors:
+        side: scalar_vector
+    - alias: network_vector
+      selectors:
+        channel: network_vector
+---
+kind: SignalGroup
+metadata:
+  name: scalar_vector
+  labels:
+    side: scalar_vector
+spec:
+  signals:
+    - signal: counter
+      annotations:
+        direction: output
+    - signal: foo
+      annotations:
+        direction: input
+        fmi_variable_start_value: 42
+
+-- sim/data/sg_extra.yaml --
+---
+kind: SignalGroup
+metadata:
+  name: sg_a
+  labels:
+    side: scalar_vector
+spec:
+  signals:
+    - signal: shared_in
+      annotations:
+        direction: input
+    - signal: loop
+      annotations:
+        direction: output
+    - signal: hidden
+      annotations:
+        direction: output
+        internal: true
+---
+kind: SignalGroup
+metadata:
+  name: sg_b
+  labels:
+    side: scalar_vector
+spec:
+  signals:
+    - signal: shared_in
+      annotations:
+        direction: input
+    - signal: loop
+      annotations:
+        direction: input
+
+-- sim/data/signalgroup-network.yaml --
+---
+kind: SignalGroup
+metadata:
+  name: network
+  labels:
+    channel: network_vector
+  annotations:
+    vector_type: binary
+spec:
+  signals:
+    - signal: can
+      annotations:
+        mime_type: 'application/x-automotive-bus; interface=stream; type=frame; bus=can; schema=fbs; bus_id=1; node_id=2; interface_id=0'
+        fmi_variable_vref: 4
+        fmi_variable_vref_input: 4
+        fmi_variable_vref_output: 5
+        dse.standards.fmi-ls-binary-to-text.encoding: ascii85
+        dse.standards.fmi-ls-binary-to-text.vref: [2, 3, 4, 5, 6, 7, 8, 9]
+        dse.standards.fmi-ls-bus-topology.bus_id: 1
+        dse.standards.fmi-ls-bus-topology.rx_vref: [2, 4, 6, 8]
+        dse.standards.fmi-ls-bus-topology.tx_vref: [3, 5, 7, 9]
+    - signal: can_minimal
+      annotations:
+        mime_type: 'application/x-automotive-bus; interface=stream; type=frame; bus=can; schema=fbs; bus_id=2; node_id=2; interface_id=0'

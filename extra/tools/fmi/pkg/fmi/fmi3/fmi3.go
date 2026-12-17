@@ -254,6 +254,12 @@ func annotationsFromSignal(signal schema_kind.Signal) *Annotations {
 	return &Annotations{Annotation: items}
 }
 
+func hasFloatVariable(FmiXml *ModelDescription, name string) bool {
+	return slices.ContainsFunc(*FmiXml.ModelVariables.Float64, func(v Float) bool {
+		return v.Name == name
+	})
+}
+
 func ScalarSignal(signalGroupSpec schema_kind.SignalGroupSpec, FmiXml *ModelDescription) error {
 	if FmiXml.ModelVariables.Float64 == nil {
 		float := []Float{}
@@ -263,6 +269,10 @@ func ScalarSignal(signalGroupSpec schema_kind.SignalGroupSpec, FmiXml *ModelDesc
 	for _, signal := range signalGroupSpec.Signals {
 
 		causality := (*signal.Annotations)["fmi_variable_causality"].(string)
+		if hasFloatVariable(FmiXml, signal.Signal) {
+			// The same signal may be present in several SignalGroups of a channel.
+			continue
+		}
 		start := ""
 		var variability = stringPtr("discrete")
 		if causality == "input" || causality == "parameter" {
@@ -316,7 +326,7 @@ func buildBinarySignal(signal schema_kind.Signal, vref any, causality string, id
 
 	bus_id := (*signal.Annotations)["dse.standards.fmi-ls-bus-topology.bus_id"].(int)
 	mime_type := (*signal.Annotations)["mime_type"].(string)
-	encoding := (*signal.Annotations)["dse.standards.fmi-ls-binary-to-text.encoding"].(string)
+	encoding, hasEncoding := (*signal.Annotations)["dse.standards.fmi-ls-binary-to-text.encoding"].(string)
 
 	start := fmi.StartString((*signal.Annotations)["fmi_variable_start_value"])
 
@@ -336,17 +346,19 @@ func buildBinarySignal(signal schema_kind.Signal, vref any, causality string, id
 			},
 		},
 		{
-			Type: "dse.standards.fmi-ls-binary-to-text",
-			Encoding: &AnnotationField{
-				Text: encoding,
-			},
-		},
-		{
 			Type: "dse.standards.fmi-ls-bus-topology",
 			Bus_id: &AnnotationField{
 				Text: strconv.Itoa(bus_id),
 			},
 		},
+	}
+	if hasEncoding {
+		annotation = slices.Insert(annotation, 1, Annotation{
+			Type: "dse.standards.fmi-ls-binary-to-text",
+			Encoding: &AnnotationField{
+				Text: encoding,
+			},
+		})
 	}
 	ann := Annotations{Annotation: annotation}
 
@@ -476,10 +488,8 @@ func SetGeneralFmuXmlFields(fmiConfig fmi.FmiConfig, fmuXml *ModelDescription) e
 	return nil
 }
 
-func VariablesFromSignalgroups(
-	FmiXml *ModelDescription, signalGroups string, index *index.YamlFileIndex) ([]string, error) {
-
-	var channels []string
+// AddTimeVariable adds the independent variable "time" to the Model Variables.
+func AddTimeVariable(FmiXml *ModelDescription) {
 	if FmiXml.ModelVariables.Float64 == nil {
 		float := []Float{}
 		FmiXml.ModelVariables.Float64 = &float
@@ -493,6 +503,13 @@ func VariablesFromSignalgroups(
 		Description:    "Simulation time",
 	}
 	*(FmiXml.ModelVariables.Float64) = append(*(FmiXml.ModelVariables.Float64), ScalarVariable)
+}
+
+func VariablesFromSignalgroups(
+	FmiXml *ModelDescription, signalGroups string, index *index.YamlFileIndex) ([]string, error) {
+
+	var channels []string
+	AddTimeVariable(FmiXml)
 
 	if signalGroupDocs, ok := index.DocMap["SignalGroup"]; ok {
 		filter := []string{}

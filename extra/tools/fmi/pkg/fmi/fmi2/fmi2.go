@@ -190,9 +190,12 @@ func getXmlData(file string) ([]byte, error) {
 	return data, nil
 }
 
-func expandModelStructure(fmiXml *ModelDescription, vref string) error {
+// expandModelStructure adds the most recently appended ScalarVariable to the
+// Outputs and InitialUnknowns (Unknown index is the 1-based position of the
+// variable in ModelVariables, not its valueReference).
+func expandModelStructure(fmiXml *ModelDescription) error {
 	output := Unknown{
-		Index: vref,
+		Index: strconv.Itoa(len(fmiXml.ModelVariables.ScalarVariable)),
 	}
 	if fmiXml.ModelStructure.Outputs == nil {
 		fmiXml.ModelStructure.Outputs = &Outputs{}
@@ -236,6 +239,12 @@ func variabilityFromSignal(signal schema_kind.Signal, causality string) *string 
 	return nil
 }
 
+func hasScalarVariable(FmiXml *ModelDescription, name string) bool {
+	return slices.ContainsFunc(FmiXml.ModelVariables.ScalarVariable, func(v ScalarVariable) bool {
+		return v.Name == name
+	})
+}
+
 func ScalarSignal(FmiXml *ModelDescription, signalGroupSpec schema_kind.SignalGroupSpec) error {
 	for _, signal := range signalGroupSpec.Signals {
 		v := (*signal.Annotations)["fmi_variable_causality"]
@@ -243,6 +252,10 @@ func ScalarSignal(FmiXml *ModelDescription, signalGroupSpec schema_kind.SignalGr
 			continue
 		}
 		causality := v.(string)
+		if hasScalarVariable(FmiXml, signal.Signal) {
+			// The same signal may be present in several SignalGroups of a channel.
+			continue
+		}
 		start := ""
 		variability := variabilityFromSignal(signal, causality)
 		if causality == "input" || causality == "parameter" {
@@ -273,7 +286,7 @@ func ScalarSignal(FmiXml *ModelDescription, signalGroupSpec schema_kind.SignalGr
 			FmiXml.ModelVariables.ScalarVariable = append(FmiXml.ModelVariables.ScalarVariable, ScalarVariable)
 
 			if causality == "output" {
-				expandModelStructure(FmiXml, vRef)
+				expandModelStructure(FmiXml)
 			}
 		} else {
 			return fmt.Errorf("could not get value reference for signal %s", signal.Signal)
@@ -331,7 +344,7 @@ func buildBinarySignal(FmiXml *ModelDescription, signal schema_kind.Signal, vref
 	}
 	FmiXml.ModelVariables.ScalarVariable = append(FmiXml.ModelVariables.ScalarVariable, ScalarVariable)
 	if _causality == "output" {
-		expandModelStructure(FmiXml, vref)
+		expandModelStructure(FmiXml)
 	}
 
 	return ScalarVariable
